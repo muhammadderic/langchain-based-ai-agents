@@ -1,0 +1,7 @@
+[project]
+name = "nl-sqlite-investigator"
+version = "0.0.0"
+description = "Natural-Language SQLite Schema & Data Investigator"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = []
