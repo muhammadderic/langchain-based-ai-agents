@@ -4,7 +4,9 @@ version = "0.0.0"
 description = "Interactive SQLite investigator powered by a single LangChain tool, Groq, and Streamlit"
 readme = "README.md"
 requires-python = ">=3.13"
-dependencies = []
+dependencies = [
+    "langchain>=1.7.0",
+]
 
 [build-system]
 requires = ["hatchling"]
