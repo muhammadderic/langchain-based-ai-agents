@@ -8,6 +8,7 @@ dependencies = [
     "langchain>=1.7.0",
     "langchain-core>=1.9.5",
     "langchain-groq>=1.2.1",
+    "streamlit>=1.68.0",
 ]
 
 [build-system]
