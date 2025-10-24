@@ -1,0 +1,36 @@
+# Environment & secrets
+.env
+
+# Python & uv virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Testing & linting caches
+.pytest_cache/
+.ruff_cache/
+
+# Editor / OS clutter
+.vscode/
+.DS_Store
+Thumbs.db
+
+# SQLite Database files
+*.db
+*.sqlite
+*.sqlite3
+
+# SQLite temporary journal & write-ahead log (WAL) files
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+
+# Ignore your entire local data folder (Optional, based on your earlier code)
+data/
