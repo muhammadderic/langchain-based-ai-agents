@@ -4,7 +4,9 @@ version = "0.0.0"
 description = "Single-tool LangChain research agent for iterative arXiv literature exploration with token budget controls."
 readme = "README.md"
 requires-python = ">=3.13"
-dependencies = []
+dependencies = [
+    "langchain>=1.7.0",
+]
 
 [build-system]
 requires = ["hatchling"]
