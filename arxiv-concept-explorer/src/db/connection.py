@@ -11,6 +11,16 @@ from uuid import uuid4
 from src.config import DB_PATH
 
 
+def _utc_now_iso() -> str:
+    """Return the current UTC timestamp in ISO-8601 format."""
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _new_id() -> str:
+    """Generate a compact unique identifier."""
+    return uuid4().hex
+
+
 @contextmanager
 def get_connection(db_path=DB_PATH) -> Iterator[sqlite3.Connection]:
     """Yield a configured SQLite connection with foreign keys and row access enabled."""
