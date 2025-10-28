@@ -30,12 +30,14 @@ version = "0.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "langchain" },
+    { name = "langchain-core" },
     { name = "python-dotenv" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "langchain", specifier = ">=1.7.0" },
+    { name = "langchain-core", specifier = ">=1.9.5" },
     { name = "python-dotenv", specifier = ">=1.2.4" },
 ]
 
