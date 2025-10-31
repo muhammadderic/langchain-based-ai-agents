@@ -13,7 +13,11 @@ only shapes *planning* so the model spends its allowance well.
 
 from __future__ import annotations
 
-from src.config import TOKEN_TIERS, TokenTierConfig
+from src.config import (
+    DEFAULT_BUDGET_TIER,
+    TOKEN_BUDGET_TIERS,
+    get_tier_config,
+)
 
 # ---------------------------------------------------------------------------
 # Static core prompt (tier-independent)
@@ -113,26 +117,24 @@ _TIER_DIRECTIVES: dict[str, str] = {
 }
 
 
-def build_system_prompt(tier: str = "10K") -> str:
+def directive_for_tier(tier: str | None) -> str:
+    """Return the tier directive, falling back to the default tier."""
+    cfg = get_tier_config(tier)
+    return _TIER_DIRECTIVES.get(cfg.label, _TIER_DIRECTIVES[DEFAULT_BUDGET_TIER])
+
+
+def build_system_prompt(tier: str | None = None) -> str:
     """Return the system prompt for the given token-budget tier.
 
-    Falls back to the '10K' directive when ``tier`` is unknown, so a bad
-    sidebar value never produces a prompt-less run.
+    Delegates tier normalization/fallback to ``src.config.get_tier_config`` so
+    the prompt layer never re-implements that logic.
     """
-    directive = _TIER_DIRECTIVES.get(tier)
-    if directive is None:
-        directive = _TIER_DIRECTIVES["10K"]
-    return SYSTEM_PROMPT + directive
-
-
-def directive_for_tier(tier: str) -> str:
-    """Expose just the tier directive (useful for tests / Step 8 UI)."""
-    return _TIER_DIRECTIVES.get(tier, _TIER_DIRECTIVES["10K"])
+    return SYSTEM_PROMPT + directive_for_tier(tier)
 
 
 # Sanity assertion at import time: every configured tier must have a directive.
-# Prevents silent drift if TOKEN_TIERS (src/config.py) gains a new tier later.
-_missing = set(TOKEN_TIERS.keys()) - set(_TIER_DIRECTIVES.keys())
+# Prevents silent drift if TOKEN_BUDGET_TIERS (src/config.py) gains a new tier.
+_missing = set(TOKEN_BUDGET_TIERS.keys()) - set(_TIER_DIRECTIVES.keys())
 if _missing:  # pragma: no cover - guards against config/prompt mismatch
     raise RuntimeError(
         f"src/prompts.py is missing tier directives for: {sorted(_missing)}. "
