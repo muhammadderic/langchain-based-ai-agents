@@ -98,14 +98,12 @@ def _sanitize_categories(categories: Any) -> list[str]:
 
 
 def _sanitize_max_results(max_results: Any) -> int:
-    """Coerce and bound max_results to the configured per-call cap."""
+    """Coerce and bound max_results to the configured [MIN, MAX] range."""
     try:
         n = int(max_results)
     except (TypeError, ValueError):
         n = config.DEFAULT_ARXIV_MAX_RESULTS
-    if n < 1:
-        n = 1
-    return min(n, config.MAX_ARXIV_RESULTS_PER_CALL)
+    return max(config.MIN_ARXIV_MAX_RESULTS, min(n, config.MAX_ARXIV_MAX_RESULTS))
 
 
 def _sanitize_sort_by(sort_by: Any) -> str:
@@ -197,7 +195,12 @@ def search_arxiv_papers(
         full_query = f"({clean_query}) AND ({cat_clause})"
 
     try:
-        client = arxiv.Client(page_size=clean_max, delay_seconds=3.0, num_retries=2)
+        client = arxiv.Client(
+            page_size=clean_max,
+            delay_seconds=3.0,
+            num_retries=2,
+            timeout=config.ARXIV_REQUEST_TIMEOUT_SECONDS,
+        )
         search = arxiv.Search(
             query=full_query,
             max_results=clean_max,

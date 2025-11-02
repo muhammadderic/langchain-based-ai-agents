@@ -282,38 +282,61 @@ def persist_run(
 ) -> RunResult:
     """Write the finished run, its traces, and papers to SQLite.
 
-    Creates a session if ``session_id`` is None. Returns a ``RunResult`` the UI
-    can use to render history and the final answer.
+    Aligned to the actual src/db signatures:
+      - create_session(...) -> dict   (read the 'id' key)
+      - create_run(session_id, user_query, budget_tier, budget_limit_tokens) -> dict
+      - log_tool_trace(run_id, iteration_index, tool_name, tool_input, tool_output, tokens_at_step)
+      - finalize_run(run_id, *, prompt_tokens, completion_tokens, total_tokens,
+                     iterations_used, status, stop_reason, final_answer)
+      - upsert_cached_papers(papers, run_id=run_id)
+
+    Returns a RunResult the UI can render.
     """
-    # 1) Session lifecycle
+    # 1) Session lifecycle. The query lives on the session title (per schema).
     if session_id is None:
-        session_id = create_session(title=query[:80])
+        created = create_session(title=query[:80], budget_tier=tier)
+        session_id = _read_id(created, ("id", "session_id"))
     else:
-        touch_session(session_id)
+        touch_session(session_id, budget_tier=tier, title=query[:80])
 
-    run_id = create_run(session_id=session_id, query=query, tier=tier)
+    # 2) Create the run row — query + tier + limit are all required args here.
+    created_run = create_run(
+        session_id=session_id,
+        user_query=query,
+        budget_tier=tier,
+        budget_limit_tokens=tracker.total_cap,
+    )
+    run_id = _read_id(created_run, ("id", "run_id"))
 
-    # 2) Replay events into tool_traces + collect papers
+    # 3) Replay AgentEvents into the tool_traces table.
+    #    Your schema wants ONE row per tool invocation with (input, output, iter, tokens).
+    #    Agent events come in pairs: "tool_call" (input) then "tool_result" (output).
     papers: list[dict[str, Any]] = []
     final_answer = ""
     stopped_early = False
     stop_reason: Optional[str] = None
 
+    pending_call: Optional[dict[str, Any]] = None   # tool_call awaiting its result
+    iteration_index = 0
+
     for ev in events:
         if ev.kind == "tool_call":
-            log_tool_trace(
-                run_id=run_id,
-                step_type="tool_call",
-                tool_name=ev.data.get("tool"),
-                payload=ev.data.get("args", {}),
-            )
+            pending_call = {
+                "tool_name": ev.data.get("tool") or "search_arxiv_papers",
+                "tool_input": ev.data.get("args", {}),
+            }
         elif ev.kind == "tool_result":
+            iteration_index += 1
+            call = pending_call or {"tool_name": "search_arxiv_papers", "tool_input": {}}
             log_tool_trace(
                 run_id=run_id,
-                step_type="tool_result",
-                tool_name="search_arxiv_papers",
-                payload={"preview": ev.data.get("preview", "")},
+                iteration_index=iteration_index,
+                tool_name=call["tool_name"],
+                tool_input=call["tool_input"],
+                tool_output={"preview": ev.data.get("preview", "")},
+                tokens_at_step=tracker.total_tokens,
             )
+            pending_call = None
         elif ev.kind == "papers":
             papers.extend(ev.data.get("papers", []))
         elif ev.kind == "final":
@@ -322,22 +345,34 @@ def persist_run(
             stopped_early = True
             stop_reason = ev.data.get("reason")
 
-    # 3) Cache papers (dedupe by arxiv_id)
+    # Orphan tool_call (stream broke before a result) — log it so the trace is complete.
+    if pending_call is not None:
+        iteration_index += 1
+        log_tool_trace(
+            run_id=run_id,
+            iteration_index=iteration_index,
+            tool_name=pending_call["tool_name"],
+            tool_input=pending_call["tool_input"],
+            tool_output={"note": "no result — stream ended before tool output"},
+            tokens_at_step=tracker.total_tokens,
+        )
+
+    # 4) Cache papers (dedupe by arxiv_id), associated with this run.
     deduped = {p["arxiv_id"]: p for p in papers if p.get("arxiv_id")}
     if deduped:
-        upsert_cached_papers(list(deduped.values()))
+        upsert_cached_papers(list(deduped.values()), run_id=run_id)
 
-    # 4) Finalize the run with token totals + final answer
+    # 5) Finalize the run with token totals + final answer.
     snap = tracker.snapshot()
     finalize_run(
         run_id=run_id,
-        final_answer=final_answer,
         prompt_tokens=snap.get("prompt_tokens", 0),
         completion_tokens=snap.get("completion_tokens", 0),
         total_tokens=snap.get("total_tokens", 0),
-        iterations=snap.get("iterations", 0),
-        stopped_early=stopped_early,
+        iterations_used=snap.get("iterations", 0),
+        status="stopped" if stopped_early else "completed",
         stop_reason=stop_reason,
+        final_answer=final_answer,
     )
 
     return RunResult(
@@ -351,3 +386,16 @@ def persist_run(
         stop_reason=stop_reason,
         papers=list(deduped.values()),
     )
+
+
+def _read_id(obj: Any, keys: tuple[str, ...]) -> str:
+    """Pull the first matching id key out of a create_session/create_run result."""
+    if isinstance(obj, str):
+        return obj
+    if isinstance(obj, dict):
+        for k in keys:
+            if k in obj and obj[k]:
+                return str(obj[k])
+        # Fallback: first value that looks like an id
+        raise KeyError(f"None of {keys} found in DB result keys={list(obj.keys())}")
+    raise TypeError(f"Unexpected DB result type: {type(obj)!r}")

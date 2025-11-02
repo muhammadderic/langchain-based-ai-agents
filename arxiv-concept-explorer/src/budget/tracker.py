@@ -29,6 +29,11 @@ class StopDecision:
     reason: str = ""
     kind: str = "ok"  # "ok" | "tokens" | "iterations"
 
+    @property
+    def should_stop(self) -> bool:
+        """Alias for ``stop`` — matches the orchestrator's ``decision.should_stop`` read."""
+        return self.stop
+
 
 @dataclass
 class BudgetTracker:
