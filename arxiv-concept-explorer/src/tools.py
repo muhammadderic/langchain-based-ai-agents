@@ -102,7 +102,7 @@ def _sanitize_max_results(max_results: Any) -> int:
     try:
         n = int(max_results)
     except (TypeError, ValueError):
-        n = config.DEFAULT_ARXIV_RESULTS_PER_CALL
+        n = config.DEFAULT_ARXIV_MAX_RESULTS
     if n < 1:
         n = 1
     return min(n, config.MAX_ARXIV_RESULTS_PER_CALL)
@@ -156,7 +156,7 @@ def search_arxiv_papers(
     query: str,
     categories: Optional[list[str]] = None,
     sort_by: Literal["relevance", "lastUpdatedDate", "submittedDate"] = "relevance",
-    max_results: int = config.DEFAULT_ARXIV_RESULTS_PER_CALL,
+    max_results: int = config.DEFAULT_ARXIV_MAX_RESULTS,
 ) -> str:
     """Search arXiv for papers matching a keyword query.
 
