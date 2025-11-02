@@ -11,7 +11,11 @@ from typing import Any, Iterable, Optional
 
 from langchain_core.messages import BaseMessage
 
-from src.config import TOKEN_TIERS, TokenTierConfig
+from src.config import (
+    DEFAULT_BUDGET_TIER,
+    BudgetTierConfig,
+    get_tier_config,
+)
 from src.budget.estimator import (
     estimate_tokens_from_message,
     estimate_tokens_from_text,
@@ -40,30 +44,33 @@ class BudgetTracker:
             tracker.record_iteration()
     """
 
-    tier: str = "10K"
+    tier: str = DEFAULT_BUDGET_TIER
 
     prompt_tokens: int = field(default=0, init=False)
     completion_tokens: int = field(default=0, init=False)
     iterations: int = field(default=0, init=False)
 
-    _cfg: TokenTierConfig = field(init=False, repr=False)
+    _cfg: BudgetTierConfig = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        if self.tier not in TOKEN_TIERS:
-            raise ValueError(
-                f"Unknown token tier {self.tier!r}. Valid: {sorted(TOKEN_TIERS)}"
-            )
-        self._cfg = TOKEN_TIERS[self.tier]
+        # get_tier_config normalizes case/whitespace/None and falls back to
+        # DEFAULT_BUDGET_TIER, so a bad tier value never raises here.
+        cfg = get_tier_config(self.tier)
+        # Store the canonical label ("10K", not "10k") so snapshot() and the
+        # prompts.py tier-directive lookup stay consistent downstream.
+        self.tier = cfg.label
+        self._cfg = cfg
 
     # --- TIER / CAP ACCESSORS ---
 
     @property
-    def config(self) -> TokenTierConfig:
+    def config(self) -> BudgetTierConfig:
         return self._cfg
 
     @property
     def total_cap(self) -> int:
-        return self._cfg.max_tokens
+        """The tier's total token budget (e.g. 10_000 for the '10K' tier)."""
+        return self._cfg.budget_tokens
 
     @property
     def max_iterations(self) -> int:
@@ -83,7 +90,7 @@ class BudgetTracker:
             return 0.0
         return self.remaining_tokens() / self.total_cap
 
-    # --- USAGE RECODING ---
+    # --- USAGE RECORDING ---
 
     def record_llm_usage(
         self,
@@ -138,7 +145,8 @@ class BudgetTracker:
 
         Reserves half of remaining budget for the *prompt of the next call*
         (tool outputs + history re-enter as prompt tokens), so completion
-        never starves the prompt side.
+        never starves the prompt side. Capped by the tier's per-call ceiling
+        (``BudgetTierConfig.max_tokens``).
         """
         remaining = self.remaining_tokens()
         if remaining <= 0:
@@ -156,6 +164,7 @@ class BudgetTracker:
             "completion_tokens": self.completion_tokens,
             "total_tokens": self.total_tokens,
             "total_cap": self.total_cap,
+            "budget_tokens": self.total_cap,  # alias for Step 8's token meter
             "remaining_tokens": self.remaining_tokens(),
             "iterations": self.iterations,
             "max_iterations": self.max_iterations,
