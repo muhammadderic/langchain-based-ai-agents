@@ -1,401 +1,482 @@
-"""LangChain agent wiring and budget-controlled stream orchestration.
-
-Responsibilities (strictly scoped to Step 7):
-- Build ``ChatGroq(model=...)`` + ``create_agent`` with the single
-  ``search_arxiv_papers`` tool and the tier-aware system prompt.
-- Stream ``agent.stream(..., stream_mode="updates")`` as a generator of
-  human-readable progress events for Step 8's ``st.status(...)``.
-- Enforce ``BudgetTracker`` stop conditions between streamed updates and
-  break the generator cleanly when the budget or iteration cap is hit.
-- Expose ``persist_run()`` so the UI can write the run + traces + papers
-  to SQLite after the generator finishes (no DB writes inside the generator).
-
-No Streamlit imports here; no direct sqlite3 usage. Persistence is delegated
-to ``src.db`` helpers.
-"""
+"""LangChain agent wiring, update-stream orchestration, budget enforcement, and DB persistence."""
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass, field
-from typing import Any, Iterator, Optional
+import json
+from typing import Any, Iterator
 
 from langchain.agents import create_agent
-from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_groq import ChatGroq
 
-from src import config
-from src.budget import BudgetCallbackHandler, BudgetTracker, StopDecision
+from src.budget import BudgetTracker, estimate_tokens
+from src.config import (
+    DB_PATH,
+    DEFAULT_BUDGET_TIER,
+    DEFAULT_MODEL_ID,
+    get_groq_api_key,
+    get_tier_config,
+)
 from src.db import (
     create_run,
     create_session,
     finalize_run,
     log_tool_trace,
-    touch_session,
     upsert_cached_papers,
 )
 from src.prompts import build_system_prompt
-from src.tools import search_arxiv_papers, set_active_tracker
-
-logger = logging.getLogger(__name__)
+from src.tools import search_arxiv_papers
 
 
-# ---------------------------------------------------------------------------
-# Public event / result shapes
-# ---------------------------------------------------------------------------
 @dataclass
-class AgentEvent:
-    """One human-readable progress event yielded from the stream.
+class StreamEvent:
+    """Structured event yielded during agent execution for live UI rendering."""
 
-    ``kind`` lets Step 8 style events (e.g. ``st.status`` labels) without
-    string-parsing the message. ``data`` carries structured payloads for DB
-    trace logging (tool args/results, token deltas).
-    """
-
-    kind: str  # "thinking" | "tool_call" | "tool_result" | "tokens" | "final" | "stopped" | "error"
+    kind: str  # "status" | "tool_call" | "tool_result" | "tokens" | "answer" | "warning" | "error"
     message: str
-    data: dict[str, Any] = field(default_factory=dict)
+    iteration: int = 0
+    total_tokens: int = 0
+    budget_tokens: int = 0
+    payload: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
-class RunResult:
-    """Aggregated outcome of one agent run, used by Step 8 to persist."""
+class AgentRunResult:
+    """Final outcome of an agent run after stream completion or early stop."""
 
     session_id: str
     run_id: str
-    tier: str
+    status: str  # "completed" | "budget_stopped" | "error"
+    stop_reason: str | None
     final_answer: str
-    events: list[AgentEvent]
-    tracker_snapshot: dict[str, Any]
-    stopped_early: bool
-    stop_reason: Optional[str]
-    papers: list[dict[str, Any]]  # normalized arXiv records seen in tool results
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    iterations_used: int
+    papers_cached: int
+    traces: list[dict[str, Any]] = field(default_factory=list)
 
 
-# ---------------------------------------------------------------------------
-# Model + agent factory
-# ---------------------------------------------------------------------------
-def build_llm(tracker: BudgetTracker) -> ChatGroq:
-    """Instantiate ChatGroq for the active tier with budget-derived max_tokens.
-
-    ``max_tokens`` is capped by the tier's per-call allowance so a single
-    completion can never blow past the remaining budget on its own; the
-    tracker's ``next_max_tokens()`` shrinks this further as the run proceeds.
-    """
-    api_key = config.get_groq_api_key(strict=True)
+def build_chat_model(
+    tracker: BudgetTracker,
+    *,
+    api_key: str | None = None,
+    temperature: float = 0.2,) -> ChatGroq:
+    """Instantiate ChatGroq configured for openai/gpt-oss-20b and the active budget tier."""
+    resolved_key = api_key or get_groq_api_key(strict=True)
+    max_toks = max(1, tracker.effective_max_tokens())
     return ChatGroq(
-        model=config.DEFAULT_MODEL_ID,
-        api_key=api_key,
-        temperature=0.0,
-        max_tokens=tracker.next_max_tokens(),
-        max_retries=2,
-        timeout=60.0,
+        model=DEFAULT_MODEL_ID,
+        api_key=resolved_key,
+        temperature=temperature,
+        max_tokens=max_toks,
     )
 
 
-def build_agent(tracker: BudgetTracker):
-    """Assemble the single-tool agent with the tier-aware system prompt."""
-    llm = build_llm(tracker)
+def build_research_agent(
+    tracker: BudgetTracker,
+    *,
+    api_key: str | None = None,
+    temperature: float = 0.2,):
+    """Build the single-tool LangChain agent using create_agent and search_arxiv_papers."""
+    llm = build_chat_model(tracker, api_key=api_key, temperature=temperature)
+    system_prompt = build_system_prompt(
+        budget_tier=tracker.tier_label,
+        budget_tokens=tracker.budget_tokens,
+        remaining_tokens=tracker.remaining_tokens(),
+        max_iterations=tracker.tier_config.max_iterations,
+    )
     return create_agent(
         model=llm,
         tools=[search_arxiv_papers],
-        system_prompt=build_system_prompt(tracker.tier),
+        system_prompt=system_prompt,
     )
 
 
-# ---------------------------------------------------------------------------
-# Event extraction helpers (pure, no side effects)
-# ---------------------------------------------------------------------------
-def _extract_papers_from_tool_message(msg: ToolMessage) -> list[dict[str, Any]]:
-    """Best-effort parse of arXiv IDs/titles from the tool's text payload.
+def _extract_text_content(content: Any) -> str:
+    """Normalize string or content-block list message content into plain text."""
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text", "")))
+        return "\n".join(p.strip() for p in parts if p.strip()).strip()
+    return str(content or "").strip()
 
-    The tool emits blocks containing ``arXiv ID: <id>`` and ``URL: <url>`` lines.
-    We parse those into normalized records for DB caching; if parsing fails we
-    simply return an empty list (the agent still sees the full text).
-    """
-    import re
 
-    text = msg.content if isinstance(msg.content, str) else str(msg.content)
-    blocks = re.split(r"\n\[\d+\]", text)
-    papers: list[dict[str, Any]] = []
-    for block in blocks:
-        id_match = re.search(r"arXiv ID:\s*(\S+)", block)
-        if not id_match:
-            continue
-        title_match = re.search(r"\]\s*(.+)", block)
-        url_match = re.search(r"URL:\s*(\S+)", block)
-        papers.append(
-            {
-                "arxiv_id": id_match.group(1).strip(),
-                "title": (title_match.group(1).strip() if title_match else ""),
-                "url": (url_match.group(1).strip() if url_match else ""),
-            }
+def _parse_tool_output(raw_content: Any) -> dict[str, Any]:
+    """Parse JSON tool output into a dictionary while safely handling raw strings."""
+    text = _extract_text_content(raw_content)
+    if not text:
+        return {"status": "empty", "papers": []}
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+        return {"status": "ok", "data": parsed, "papers": []}
+    except (TypeError, json.JSONDecodeError):
+        return {"status": "raw_text", "raw": text, "papers": []}
+
+
+def _build_initial_messages(
+    history_messages: list[BaseMessage] | None,
+    user_query: str,
+    tracker: BudgetTracker,) -> list[BaseMessage]:
+    """Assemble trimmed prior messages plus the current user query."""
+    cleaned_query = (user_query or "").strip()
+    prior = tracker.trim_messages(list(history_messages or []))
+    return [*prior, HumanMessage(content=cleaned_query)]
+
+
+def _synthesize_fallback_answer(
+    user_query: str,
+    collected_papers: dict[str, dict[str, Any]],
+    stop_reason: str | None,) -> str:
+    """Build a grounded partial summary from retrieved papers if stopped before a final reply."""
+    lines: list[str] = [
+        "### Partial Synthesis (Budget / Iteration Limit Reached)",
+        f"**Query:** {user_query.strip()}",
+    ]
+    if stop_reason:
+        lines.append(f"**Stop Reason:** {stop_reason}")
+
+    if not collected_papers:
+        lines.append(
+            "\nNo verified arXiv papers were retrieved before stopping. "
+            "Try a higher token budget tier (`5K`–`100K`) or a more focused search query."
         )
-    return papers
+        return "\n".join(lines)
+
+    lines.append("\n### Retrieved Papers Grounded in Tool Results")
+    for paper in list(collected_papers.values())[:8]:
+        arxiv_id = paper.get("arxiv_id", "unknown")
+        title = paper.get("title", "Untitled")
+        abs_url = paper.get("abs_url") or f"https://arxiv.org/abs/{arxiv_id}"
+        pub_date = paper.get("published_date") or "n/a"
+        cats = ", ".join(paper.get("categories") or []) or "n/a"
+        abstract = paper.get("abstract") or ""
+        lines.append(
+            f"- **[{title}]({abs_url})** (`arXiv:{arxiv_id}`, `{pub_date}`, `{cats}`): {abstract}"
+        )
+    return "\n".join(lines)
 
 
-def _summarize_tool_call(tool_call: dict[str, Any]) -> str:
-    """Render a compact 'Calling tool: name(args)' string for the UI."""
-    name = tool_call.get("name", "tool")
-    args = tool_call.get("args", {}) or {}
-    parts = []
-    for key in ("query", "categories", "sort_by", "max_results"):
-        if key in args and args[key] not in (None, "", []):
-            parts.append(f"{key}={args[key]!r}")
-    return f"Calling tool: {name}({', '.join(parts)})"
-
-
-# ---------------------------------------------------------------------------
-# Core stream generator
-# ---------------------------------------------------------------------------
 def run_agent_stream(
-    query: str,
-    tracker: BudgetTracker,
+    user_query: str,
     *,
-    session_id: Optional[str] = None,
-) -> Iterator[AgentEvent]:
-    """Stream one research run as progress events, enforcing budget stops.
+    budget_tier: str = DEFAULT_BUDGET_TIER,
+    session_id: str | None = None,
+    history_messages: list[BaseMessage] | None = None,
+    api_key: str | None = None,
+    db_path=DB_PATH,) -> Iterator[StreamEvent | AgentRunResult]:
+    """Stream agent updates with token budget enforcement and persist run telemetry to SQLite."""
+    cleaned_query = (user_query or "").strip()
+    tier_cfg = get_tier_config(budget_tier)
+    tracker = BudgetTracker(tier_cfg)
 
-    Yields ``AgentEvent`` objects in order: thinking → tool_call → tool_result
-    → tokens → (repeat) → final. If ``tracker.should_stop()`` fires between
-    updates, yields a ``stopped`` event and breaks the generator — no further
-    LLM calls are made.
+    active_session_id = session_id
+    if not active_session_id:
+        created_session = create_session(
+            title=cleaned_query[:80] or "arXiv Exploration",
+            budget_tier=tier_cfg.label,
+            db_path=db_path,
+        )
+        active_session_id = created_session["id"]
 
-    The caller (Step 8) is responsible for creating the session/run rows and
-    calling ``persist_run()`` after this generator is exhausted.
-    """
-    # Bind the tracker so src/tools.py trims abstracts against it.
-    set_active_tracker(tracker)
+    run_record = create_run(
+        session_id=active_session_id,
+        user_query=cleaned_query,
+        budget_tier=tier_cfg.label,
+        budget_limit_tokens=tier_cfg.budget_tokens,
+        db_path=db_path,
+    )
+    run_id = run_record["id"]
 
-    agent = build_agent(tracker)
-    callback = BudgetCallbackHandler(tracker)
-
-    # Seed the conversation with the user query. The system prompt is already
-    # baked into the agent by create_agent, so we only send the human turn.
-    messages = [HumanMessage(content=query)]
+    collected_papers: dict[str, dict[str, Any]] = {}
+    traces: list[dict[str, Any]] = []
+    final_answer = ""
+    run_status = "completed"
+    stop_reason: str | None = None
+    step_counter = 0
 
     try:
-        yield AgentEvent("thinking", f"Thinking... (tier {tracker.tier})")
+        if not cleaned_query:
+            run_status = "error"
+            stop_reason = "Empty user query."
+            final_answer = "Please enter a research topic, methodology, dataset, or baseline query."
+            yield StreamEvent(
+                kind="error",
+                message=final_answer,
+                iteration=0,
+                total_tokens=0,
+                budget_tokens=tracker.budget_tokens,
+            )
+            return
 
-        stream = agent.stream(
-            {"messages": messages},
-            stream_mode="updates",
-            config={"callbacks": [callback]},
+        # Validate API key before starting the stream so UI can display a clear error.
+        resolved_key = get_groq_api_key(strict=True) if api_key is None else api_key
+        if not resolved_key:
+            raise ValueError(
+                "GROQ_API_KEY is not set. Configure GROQ_API_KEY in .env before running the agent."
+            )
+
+        messages = _build_initial_messages(history_messages, cleaned_query, tracker)
+        upcoming_tokens = estimate_tokens(messages)
+        if tracker.should_stop(upcoming_input_tokens=upcoming_tokens):
+            run_status = "budget_stopped"
+            stop_reason = tracker.stop_reason or "Token budget too small to start iteration."
+            final_answer = _synthesize_fallback_answer(cleaned_query, collected_papers, stop_reason)
+            yield StreamEvent(
+                kind="warning",
+                message=stop_reason,
+                iteration=tracker.iterations,
+                total_tokens=tracker.total_tokens,
+                budget_tokens=tracker.budget_tokens,
+            )
+            yield StreamEvent(
+                kind="answer",
+                message=final_answer,
+                iteration=tracker.iterations,
+                total_tokens=tracker.total_tokens,
+                budget_tokens=tracker.budget_tokens,
+            )
+            return
+
+        agent = build_research_agent(tracker, api_key=resolved_key)
+        recursion_limit = max(4, tier_cfg.max_iterations * 3 + 2)
+
+        yield StreamEvent(
+            kind="status",
+            message="Thinking...",
+            iteration=0,
+            total_tokens=tracker.total_tokens,
+            budget_tokens=tracker.budget_tokens,
         )
 
-        final_answer = ""
-        seen_papers: list[dict[str, Any]] = []
+        pending_tool_calls: dict[str, dict[str, Any]] = {}
 
-        for chunk in stream:
-            # chunk is a dict of node_name -> node_output. Each yielded update
-            # is one graph step; we inspect the tracker AFTER each step so a
-            # stop decision breaks before the next LLM call.
-            for node_name, node_output in chunk.items():
-                msgs = (node_output or {}).get("messages", []) if isinstance(node_output, dict) else []
+        for update_chunk in agent.stream(
+            {"messages": messages},
+            config={"callbacks": [tracker], "recursion_limit": recursion_limit},
+            stream_mode="updates",
+        ):
+            if not isinstance(update_chunk, dict):
+                continue
 
-                for msg in msgs:
+            for node_name, node_update in update_chunk.items():
+                if not isinstance(node_update, dict):
+                    continue
+                node_messages = node_update.get("messages") or []
+                if not isinstance(node_messages, list):
+                    continue
+
+                for msg in node_messages:
                     if isinstance(msg, AIMessage):
-                        # Tool calls requested by the model.
-                        for tc in (msg.tool_calls or []):
-                            yield AgentEvent(
-                                "tool_call",
-                                _summarize_tool_call(tc),
-                                data={"tool": tc.get("name"), "args": tc.get("args", {})},
-                            )
-                        # Final text answer (no tool calls → model is done).
-                        if msg.content and not msg.tool_calls:
-                            final_answer = msg.content if isinstance(msg.content, str) else str(msg.content)
-                            yield AgentEvent("final", final_answer)
+                        tokens_before = tracker.total_tokens
+                        tracker.record_message_usage(
+                            msg,
+                            fallback_input=cleaned_query if tracker.iterations == 0 else None,
+                            count_iteration=False,
+                        )
+                        if tracker.total_tokens == tokens_before:
+                            # Ensure iteration count advances even when on_llm_end didn't fire.
+                            tracker.iterations += 1
+
+                        step_counter = tracker.iterations
+                        yield StreamEvent(
+                            kind="tokens",
+                            message=(
+                                f"Tokens used: {tracker.total_tokens:,} / {tracker.budget_tokens:,} "
+                                f"({tracker.tier_label})"
+                            ),
+                            iteration=step_counter,
+                            total_tokens=tracker.total_tokens,
+                            budget_tokens=tracker.budget_tokens,
+                            payload={
+                                "prompt_tokens": tracker.prompt_tokens,
+                                "completion_tokens": tracker.completion_tokens,
+                                "remaining_tokens": tracker.remaining_tokens(),
+                            },
+                        )
+
+                        tool_calls = getattr(msg, "tool_calls", None) or []
+                        if tool_calls:
+                            for tc in tool_calls:
+                                tc_id = str(tc.get("id") or f"call_{step_counter}_{len(pending_tool_calls)}")
+                                tc_name = str(tc.get("name") or "search_arxiv_papers")
+                                tc_args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                                pending_tool_calls[tc_id] = {
+                                    "name": tc_name,
+                                    "args": tc_args,
+                                    "iteration": step_counter,
+                                }
+                                args_summary = ", ".join(
+                                    f"{k}={v!r}" for k, v in tc_args.items()
+                                )
+                                yield StreamEvent(
+                                    kind="tool_call",
+                                    message=f"Calling tool: {tc_name}({args_summary})",
+                                    iteration=step_counter,
+                                    total_tokens=tracker.total_tokens,
+                                    budget_tokens=tracker.budget_tokens,
+                                    payload={"tool_name": tc_name, "tool_input": tc_args},
+                                )
+                        else:
+                            msg_text = _extract_text_content(msg.content)
+                            if msg_text:
+                                final_answer = msg_text
 
                     elif isinstance(msg, ToolMessage):
-                        text = msg.content if isinstance(msg.content, str) else str(msg.content)
-                        yield AgentEvent(
-                            "tool_result",
-                            "Inspecting tool output...",
-                            data={"tool_call_id": msg.tool_call_id, "preview": text[:200]},
+                        tool_call_id = str(getattr(msg, "tool_call_id", "") or "")
+                        matched_call = pending_tool_calls.pop(tool_call_id, None)
+                        tool_name = (
+                            matched_call["name"]
+                            if matched_call
+                            else (getattr(msg, "name", None) or "search_arxiv_papers")
                         )
-                        papers = _extract_papers_from_tool_message(msg)
-                        if papers:
-                            seen_papers.extend(papers)
-                            # Log each paper as a trace so Step 8 can persist.
-                            yield AgentEvent(
-                                "papers",
-                                f"Retrieved {len(papers)} paper(s)",
-                                data={"papers": papers},
-                            )
+                        tool_input = matched_call["args"] if matched_call else {}
+                        iter_idx = matched_call["iteration"] if matched_call else max(1, step_counter)
 
-            # Budget / iteration gate: check AFTER each yielded update.
-            decision: StopDecision = tracker.should_stop()
-            if decision.should_stop:
-                yield AgentEvent(
-                    "stopped",
-                    f"Stopping early: {decision.reason}",
-                    data={"kind": decision.kind, "reason": decision.reason},
+                        parsed_output = _parse_tool_output(msg.content)
+                        trimmed_output = tracker.trim_tool_output(parsed_output)
+
+                        papers_list = (
+                            trimmed_output.get("papers")
+                            if isinstance(trimmed_output, dict)
+                            and isinstance(trimmed_output.get("papers"), list)
+                            else []
+                        )
+                        for p in papers_list:
+                            if isinstance(p, dict) and p.get("arxiv_id"):
+                                collected_papers[str(p["arxiv_id"])] = p
+
+                        trace_record = {
+                            "iteration_index": iter_idx,
+                            "tool_name": tool_name,
+                            "tool_input": tool_input,
+                            "tool_output": trimmed_output,
+                            "tokens_at_step": tracker.total_tokens,
+                        }
+                        traces.append(trace_record)
+                        log_tool_trace(
+                            run_id=run_id,
+                            iteration_index=iter_idx,
+                            tool_name=tool_name,
+                            tool_input=tool_input,
+                            tool_output=trimmed_output,
+                            tokens_at_step=tracker.total_tokens,
+                            db_path=db_path,
+                        )
+
+                        paper_count = len(papers_list)
+                        status_label = (
+                            trimmed_output.get("status", "ok")
+                            if isinstance(trimmed_output, dict)
+                            else "ok"
+                        )
+                        yield StreamEvent(
+                            kind="tool_result",
+                            message=(
+                                f"Inspecting tool output... ({tool_name}: {status_label}, "
+                                f"{paper_count} paper(s))"
+                            ),
+                            iteration=iter_idx,
+                            total_tokens=tracker.total_tokens,
+                            budget_tokens=tracker.budget_tokens,
+                            payload={
+                                "tool_name": tool_name,
+                                "status": status_label,
+                                "paper_count": paper_count,
+                                "papers": papers_list,
+                            },
+                        )
+
+            # Check budget & iteration limits after each streamed step.
+            if tracker.should_stop():
+                run_status = "budget_stopped"
+                stop_reason = tracker.stop_reason
+                yield StreamEvent(
+                    kind="warning",
+                    message=stop_reason or "Budget or iteration limit reached; halting loop.",
+                    iteration=tracker.iterations,
+                    total_tokens=tracker.total_tokens,
+                    budget_tokens=tracker.budget_tokens,
                 )
-                if not final_answer:
-                    final_answer = (
-                        "Search stopped before a full synthesis was produced "
-                        f"({decision.reason}). Partial evidence gathered above."
-                    )
                 break
 
-        # Emit a final token-usage event after the loop (or after the break).
-        snap = tracker.snapshot()
-        yield AgentEvent(
-            "tokens",
-            f"Tokens used: {snap.get('total_tokens', 0)} / {snap.get('budget_tokens', 0)} "
-            f"(iterations: {snap.get('iterations', 0)})",
-            data=snap,
-        )
+            if not final_answer and node_name != "tools":
+                yield StreamEvent(
+                    kind="status",
+                    message="Thinking...",
+                    iteration=tracker.iterations,
+                    total_tokens=tracker.total_tokens,
+                    budget_tokens=tracker.budget_tokens,
+                )
 
         if not final_answer:
-            final_answer = "No synthesis was produced (empty stream)."
+            final_answer = _synthesize_fallback_answer(cleaned_query, collected_papers, stop_reason)
 
-        # Attach the collected papers to the last event's data for the caller
-        # to persist. We store them on the tracker snapshot for convenience.
-        snap["_papers"] = seen_papers
+        yield StreamEvent(
+            kind="answer",
+            message=final_answer,
+            iteration=tracker.iterations,
+            total_tokens=tracker.total_tokens,
+            budget_tokens=tracker.budget_tokens,
+        )
 
-    except Exception as exc:  # noqa: BLE001 - stream boundary must surface errors as events
-        logger.exception("Agent stream failed for query=%r", query)
-        yield AgentEvent(
-            "error",
-            f"Agent run failed: {exc}",
-            data={"error": str(exc)},
+    except Exception as exc:
+        run_status = "error"
+        stop_reason = f"{type(exc).__name__}: {exc}"
+        if not final_answer:
+            final_answer = _synthesize_fallback_answer(cleaned_query, collected_papers, stop_reason)
+        yield StreamEvent(
+            kind="error",
+            message=f"Agent execution halted due to error: {exc}",
+            iteration=tracker.iterations,
+            total_tokens=tracker.total_tokens,
+            budget_tokens=tracker.budget_tokens,
+        )
+        yield StreamEvent(
+            kind="answer",
+            message=final_answer,
+            iteration=tracker.iterations,
+            total_tokens=tracker.total_tokens,
+            budget_tokens=tracker.budget_tokens,
         )
 
     finally:
-        # Always clear the tracker binding so the next run starts clean.
-        set_active_tracker(None)
-
-
-# ---------------------------------------------------------------------------
-# Persistence helper (called by Step 8 AFTER the generator drains)
-# ---------------------------------------------------------------------------
-def persist_run(
-    *,
-    query: str,
-    tier: str,
-    tracker: BudgetTracker,
-    events: list[AgentEvent],
-    session_id: Optional[str] = None,
-) -> RunResult:
-    """Write the finished run, its traces, and papers to SQLite.
-
-    Aligned to the actual src/db signatures:
-      - create_session(...) -> dict   (read the 'id' key)
-      - create_run(session_id, user_query, budget_tier, budget_limit_tokens) -> dict
-      - log_tool_trace(run_id, iteration_index, tool_name, tool_input, tool_output, tokens_at_step)
-      - finalize_run(run_id, *, prompt_tokens, completion_tokens, total_tokens,
-                     iterations_used, status, stop_reason, final_answer)
-      - upsert_cached_papers(papers, run_id=run_id)
-
-    Returns a RunResult the UI can render.
-    """
-    # 1) Session lifecycle. The query lives on the session title (per schema).
-    if session_id is None:
-        created = create_session(title=query[:80], budget_tier=tier)
-        session_id = _read_id(created, ("id", "session_id"))
-    else:
-        touch_session(session_id, budget_tier=tier, title=query[:80])
-
-    # 2) Create the run row — query + tier + limit are all required args here.
-    created_run = create_run(
-        session_id=session_id,
-        user_query=query,
-        budget_tier=tier,
-        budget_limit_tokens=tracker.total_cap,
-    )
-    run_id = _read_id(created_run, ("id", "run_id"))
-
-    # 3) Replay AgentEvents into the tool_traces table.
-    #    Your schema wants ONE row per tool invocation with (input, output, iter, tokens).
-    #    Agent events come in pairs: "tool_call" (input) then "tool_result" (output).
-    papers: list[dict[str, Any]] = []
-    final_answer = ""
-    stopped_early = False
-    stop_reason: Optional[str] = None
-
-    pending_call: Optional[dict[str, Any]] = None   # tool_call awaiting its result
-    iteration_index = 0
-
-    for ev in events:
-        if ev.kind == "tool_call":
-            pending_call = {
-                "tool_name": ev.data.get("tool") or "search_arxiv_papers",
-                "tool_input": ev.data.get("args", {}),
-            }
-        elif ev.kind == "tool_result":
-            iteration_index += 1
-            call = pending_call or {"tool_name": "search_arxiv_papers", "tool_input": {}}
-            log_tool_trace(
-                run_id=run_id,
-                iteration_index=iteration_index,
-                tool_name=call["tool_name"],
-                tool_input=call["tool_input"],
-                tool_output={"preview": ev.data.get("preview", "")},
-                tokens_at_step=tracker.total_tokens,
-            )
-            pending_call = None
-        elif ev.kind == "papers":
-            papers.extend(ev.data.get("papers", []))
-        elif ev.kind == "final":
-            final_answer = ev.message
-        elif ev.kind == "stopped":
-            stopped_early = True
-            stop_reason = ev.data.get("reason")
-
-    # Orphan tool_call (stream broke before a result) — log it so the trace is complete.
-    if pending_call is not None:
-        iteration_index += 1
-        log_tool_trace(
+        papers_cached = upsert_cached_papers(
+            list(collected_papers.values()),
             run_id=run_id,
-            iteration_index=iteration_index,
-            tool_name=pending_call["tool_name"],
-            tool_input=pending_call["tool_input"],
-            tool_output={"note": "no result — stream ended before tool output"},
-            tokens_at_step=tracker.total_tokens,
+            db_path=db_path,
+        )
+        finalize_run(
+            run_id=run_id,
+            prompt_tokens=tracker.prompt_tokens,
+            completion_tokens=tracker.completion_tokens,
+            total_tokens=tracker.total_tokens,
+            iterations_used=tracker.iterations,
+            status=run_status,
+            stop_reason=stop_reason,
+            final_answer=final_answer,
+            db_path=db_path,
         )
 
-    # 4) Cache papers (dedupe by arxiv_id), associated with this run.
-    deduped = {p["arxiv_id"]: p for p in papers if p.get("arxiv_id")}
-    if deduped:
-        upsert_cached_papers(list(deduped.values()), run_id=run_id)
-
-    # 5) Finalize the run with token totals + final answer.
-    snap = tracker.snapshot()
-    finalize_run(
+    yield AgentRunResult(
+        session_id=active_session_id,
         run_id=run_id,
-        prompt_tokens=snap.get("prompt_tokens", 0),
-        completion_tokens=snap.get("completion_tokens", 0),
-        total_tokens=snap.get("total_tokens", 0),
-        iterations_used=snap.get("iterations", 0),
-        status="stopped" if stopped_early else "completed",
+        status=run_status,
         stop_reason=stop_reason,
         final_answer=final_answer,
+        prompt_tokens=tracker.prompt_tokens,
+        completion_tokens=tracker.completion_tokens,
+        total_tokens=tracker.total_tokens,
+        iterations_used=tracker.iterations,
+        papers_cached=papers_cached,
+        traces=traces,
     )
-
-    return RunResult(
-        session_id=session_id,
-        run_id=run_id,
-        tier=tier,
-        final_answer=final_answer,
-        events=events,
-        tracker_snapshot=snap,
-        stopped_early=stopped_early,
-        stop_reason=stop_reason,
-        papers=list(deduped.values()),
-    )
-
-
-def _read_id(obj: Any, keys: tuple[str, ...]) -> str:
-    """Pull the first matching id key out of a create_session/create_run result."""
-    if isinstance(obj, str):
-        return obj
-    if isinstance(obj, dict):
-        for k in keys:
-            if k in obj and obj[k]:
-                return str(obj[k])
-        # Fallback: first value that looks like an id
-        raise KeyError(f"None of {keys} found in DB result keys={list(obj.keys())}")
-    raise TypeError(f"Unexpected DB result type: {type(obj)!r}")
