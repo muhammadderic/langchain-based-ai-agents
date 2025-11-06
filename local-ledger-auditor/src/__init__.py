@@ -1,0 +1,1 @@
+"""Personal Finance Analysis Agent — local, single-tool LangChain agent."""
