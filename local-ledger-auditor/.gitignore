@@ -31,6 +31,3 @@ Thumbs.db
 *.sqlite-journal
 *.sqlite-wal
 *.sqlite-shm
-
-# Ignore your entire local data folder (Optional, based on your earlier code)
-data/
