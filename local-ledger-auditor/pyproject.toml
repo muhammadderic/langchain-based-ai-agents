@@ -15,6 +15,3 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/personal_finance_agent"]
-
-[tool.uv]
-dev-dependencies = []
