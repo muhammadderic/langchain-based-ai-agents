@@ -5,6 +5,7 @@ description = "Local, single-tool LangChain agent for personal finance CSV/SQLit
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "pandas>=3.1.2",
     "python-dotenv>=1.2.4",
 ]
 
