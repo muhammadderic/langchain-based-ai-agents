@@ -1,0 +1,1 @@
+"""Package marker — agent construction and execution modules."""
