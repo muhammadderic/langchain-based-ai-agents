@@ -1,0 +1,1 @@
+"""Package marker — Streamlit UI module."""
