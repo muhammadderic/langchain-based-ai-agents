@@ -43,15 +43,20 @@ CANONICAL_COLUMNS: list[str] = [
 # ignores whitespace/underscores, so "Transaction Date" and "txn_date" both
 # match "date".
 _COLUMN_ALIASES: dict[str, list[str]] = {
-    "date": ["date", "transactiondate", "txndate", "postingdate", "postdate"],
-    "description": ["description", "details", "memo", "narrative", "transactiondetails"],
+    "date": ["date", "transactiondate", "txndate", "postingdate", "postdate",
+             "tanggal", "tanggaltransaksi"],
+    "description": ["description", "details", "memo", "narrative", "transactiondetails",
+                     "keterangan"],
     "merchant": ["merchant", "payee", "merchantname", "counterparty"],
     "amount": ["amount", "transactionamount", "value"],
-    "debit": ["debit", "debitamount", "withdrawal"],
-    "credit": ["credit", "creditamount", "deposit"],
-    "currency": ["currency", "currencycode", "ccy"],
+    "debit": ["debit", "debitamount", "withdrawal"],  # "debit" already matches Indonesian "Debit"
+    "credit": ["credit", "creditamount", "deposit",
+               "kredit"],
+    "currency": ["currency", "currencycode", "ccy",
+                 "matauang"],
     "direction": ["direction", "type", "transactiontype", "drcr"],
-    "category": ["category", "categoryname", "classification"],
+    "category": ["category", "categoryname", "classification",
+                 "kategori"],
 }
 
 
