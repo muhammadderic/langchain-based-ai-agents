@@ -155,3 +155,26 @@ def truncate_message_history(
 
     kept_reversed.reverse()
     return system_msgs + kept_reversed
+
+
+def build_budget_status_note(tracker) -> str:
+    """
+    A short, model-facing note describing the current budget state, injected
+    into the conversation on every iteration so the agent can PROACTIVELY
+    choose a leaner investigation strategy — e.g. one broad query instead of
+    a multi-step drill-down — rather than being silently cut off by the
+    runner after the fact.
+    """
+    status = tracker.status_summary()
+    if status["remaining"] <= MIN_OUTPUT_TOKENS:
+        return (
+            "[System note] Token budget is nearly exhausted. Do not request "
+            "further tool calls — answer now using only the data already "
+            "gathered above."
+        )
+    return (
+        f"[System note] Budget remaining: {status['remaining']} of "
+        f"{status['budget']} tokens for this question. If this is tight, "
+        f"prefer ONE broad, well-aggregated query over several narrow ones, "
+        f"and answer as soon as you have enough to give a grounded answer."
+    )
