@@ -196,9 +196,13 @@ class DuckDBLedger:
         lines = [
             f"Table '{self.TRANSACTIONS_TABLE}' (all imported rows, including invalid ones):",
         ]
-        for col, dtype in self._conn.execute(
-            f"DESCRIBE {self.TRANSACTIONS_TABLE}"
-        ).fetchall():
+        # DuckDB's DESCRIBE returns more than 2 columns (column_name, column_type,
+        # null, key, default, extra) depending on version — select only what we
+        # need instead of unpacking the full row shape.
+        describe_rows = self._conn.execute(
+            f"SELECT column_name, column_type FROM (DESCRIBE {self.TRANSACTIONS_TABLE})"
+        ).fetchall()
+        for col, dtype in describe_rows:
             lines.append(f"  - {col} ({dtype})")
         lines.append(
             f"View '{self.VALID_TRANSACTIONS_VIEW}' — same columns, pre-filtered to "
