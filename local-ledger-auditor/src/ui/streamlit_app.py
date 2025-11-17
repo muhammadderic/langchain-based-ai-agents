@@ -215,6 +215,7 @@ def _replay_turn_status(events: list[AgentExecutionEvent], terminated_reason: st
         "budget_exhausted": "Investigation stopped — budget exhausted",
         "error": "Investigation stopped — error",
         "max_iterations": "Investigation stopped — step limit reached",
+        "completed_tight_budget": "Investigation complete — tight budget",
     }.get(terminated_reason, "Investigation")
 
     with st.status(label, state=state, expanded=False) as status_box:
@@ -276,6 +277,7 @@ def _handle_new_question(question: str) -> None:
                     "budget_exhausted": "Investigation stopped — budget exhausted",
                     "error": "Investigation stopped — error",
                     "max_iterations": "Investigation stopped — step limit reached",
+                    "completed_tight_budget": "Investigation complete — tight budget",
                 }.get(terminated_reason, "Investigation complete")
                 status_box.update(
                     label=label,

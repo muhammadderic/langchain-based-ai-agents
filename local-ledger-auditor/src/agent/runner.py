@@ -19,16 +19,20 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Iterator
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_groq import ChatGroq
 
 from src.agent.graph import SYSTEM_PROMPT, build_finance_agent
 from src.budgeting.limits import (
     SAFETY_MARGIN_TOKENS,
+    MIN_OUTPUT_TOKENS,
+    build_budget_status_note,
     estimate_tokens,
     scaled_max_output_tokens,
     truncate_message_history,
     truncate_tool_result_json,
 )
+from src.config import MODEL_NAME, MODEL_TEMPERATURE
 from src.budgeting.tracker import BudgetExhaustedError, TokenBudgetTracker
 from src.data.ledger import DuckDBLedger
 
@@ -91,6 +95,35 @@ def _build_truncated_view(
     return view
 
 
+def _force_final_answer(tracker: TokenBudgetTracker, full_messages: list[BaseMessage]) -> str:
+    """
+    Called only when the budget can no longer safely cover another
+    tool-calling round. Rather than returning a canned "ran out of budget"
+    string, make ONE direct, tool-less call asking the model to synthesize
+    its best possible answer from whatever tool results are already in
+    full_messages — a genuine, grounded answer, just under tighter output
+    constraints.
+    """
+    remaining = tracker.remaining_tokens
+    max_out = max(min(remaining - 20, tracker.tier.max_output_tokens), MIN_OUTPUT_TOKENS)
+
+    model = ChatGroq(
+        model=MODEL_NAME,
+        temperature=MODEL_TEMPERATURE,
+        max_tokens=max_out,
+        callbacks=[tracker.get_callback_handler()],
+    )
+    finalize_instruction = HumanMessage(content=(
+        "[System note] Token budget is nearly exhausted. Do NOT request "
+        "further tool calls. Using ONLY the information already gathered "
+        "above, give your best concise, grounded answer now. If what's "
+        "gathered so far is not enough to fully answer, say so plainly "
+        "rather than guessing."
+    ))
+    response = model.invoke([SystemMessage(content=SYSTEM_PROMPT)] + full_messages + [finalize_instruction])
+    return str(response.content)
+
+
 def run_agent_turn(
     ledger: DuckDBLedger,
     tracker: TokenBudgetTracker,
@@ -135,12 +168,31 @@ def run_agent_turn(
             tracker.ensure_can_proceed(estimated_next_prompt_tokens=estimated_prompt)
         except BudgetExhaustedError as exc:
             yield AgentExecutionEvent(kind="budget_stopped", content=str(exc), token_status=tracker.status_summary())
+
+            has_evidence = any(isinstance(m, ToolMessage) for m in full_messages)
+            if has_evidence and tracker.remaining_tokens > MIN_OUTPUT_TOKENS:
+                try:
+                    final_answer = _force_final_answer(tracker, full_messages)
+                    full_messages.append(AIMessage(content=final_answer))
+                    yield AgentExecutionEvent(kind="final_answer", content=final_answer, token_status=tracker.status_summary())
+                    yield AgentExecutionEvent(
+                        kind="turn_complete",
+                        terminated_reason="completed_tight_budget",
+                        final_answer=final_answer,
+                        messages=full_messages,
+                        token_status=tracker.status_summary(),
+                    )
+                    return
+                except Exception:
+                    pass  # fall through to the honest message below
+
             yield AgentExecutionEvent(
                 kind="turn_complete",
                 terminated_reason="budget_exhausted",
                 final_answer=(
-                    "I reached the selected token budget before finishing this "
-                    "investigation. Here is what I was able to determine so far."
+                    "The token budget was too small to gather any data before "
+                    "running out. Try a smaller/more specific question, or "
+                    "increase the token budget tier."
                 ),
                 messages=full_messages,
                 token_status=tracker.status_summary(),
@@ -152,6 +204,7 @@ def run_agent_turn(
         max_out = scaled_max_output_tokens(tracker.tier, remaining)
         input_budget = max(remaining - max_out - SAFETY_MARGIN_TOKENS, MIN_INPUT_TOKEN_FLOOR)
         model_view = _build_truncated_view(ledger, full_messages, input_budget)
+        model_view.append(HumanMessage(content=build_budget_status_note(tracker)))
 
         agent = build_finance_agent(ledger, tracker, max_output_tokens=max_out)
 
